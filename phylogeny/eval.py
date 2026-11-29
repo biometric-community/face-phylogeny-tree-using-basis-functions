@@ -112,6 +112,12 @@ def evaluate(cfg: dict) -> Dict:
         S_parzen = build_score_matrix(alphas, alphas, pf, pb, bandwidth=bandwidth)
         # Combine Parzen likelihood ratio with asymmetric mapping residual and spatial sharpness
         res_scale = float(np.median(residuals[residuals > 0])) + 1e-8 if np.any(residuals > 0) else 1.0
+        pix_mse = np.zeros_like(residuals)
+        for i in range(chain_len):
+            for j in range(chain_len):
+                if i != j:
+                    pix_mse[i, j] = float(np.mean((grays[i] - grays[j]) ** 2))
+        pix_scale = float(np.median(pix_mse[pix_mse > 0])) + 1e-8 if np.any(pix_mse > 0) else 1.0
         hf_scale = float(np.std(hf)) + 1e-8
         S_comb = np.zeros_like(S_parzen)
         cost = np.zeros_like(residuals)
@@ -123,9 +129,9 @@ def evaluate(cfg: dict) -> Dict:
                 asym_hf = (hf[j] - hf[i]) / hf_scale
                 # S[i,j] > 0 means j is ancestor of i
                 S_comb[i, j] = float(np.tanh(S_parzen[i, j] / 2.0) + 1.5 * np.tanh(asym_res) + 1.5 * np.tanh(asym_hf))
-                # Directed edge cost for Optimum Branching: low mapping MSE + forward direction preference
+                # Directed edge cost for Optimum Branching: mapping MSE + pixel closeness + forward direction
                 dir_pen = 0.0 if S_comb[i, j] > 0 else 2.5 * abs(S_comb[i, j])
-                cost[i, j] = float(residuals[i, j] / res_scale + dir_pen)
+                cost[i, j] = float(0.5 * (residuals[i, j] / res_scale) + 0.7 * (pix_mse[i, j] / pix_scale) + dir_pen)
         cands = root_candidates(S_comb, top_k=3)
         if rank_hit(cands, true_root_pos, 1):
             rank1 += 1
