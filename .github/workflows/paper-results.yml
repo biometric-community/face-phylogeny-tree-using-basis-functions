@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      recompute_report:
+        description: "Run real LFW phylogeny train/eval/report and upload updated REPORT.md"
+        required: false
+        default: "false"
+        type: string
 
 permissions:
   contents: read
@@ -23,3 +29,53 @@ jobs:
           python -m pip install -r requirements.txt pytest scipy scikit-learn
       - name: Check results against the paper
         run: python -m pytest tests -v -ra --tb=short
+
+  recompute-real-benchmark:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.recompute_report == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt pytest scipy scikit-learn
+      - name: Fetch real LFW dataset
+        run: |
+          python - <<'PY'
+          from sklearn.datasets import fetch_lfw_people
+          from PIL import Image
+          from pathlib import Path
+          import numpy as np
+
+          out = Path("../../datasets/lfw/lfw")
+          out.mkdir(parents=True, exist_ok=True)
+          lfw = fetch_lfw_people(color=True, resize=1.0, min_faces_per_person=5, funneled=True, download_if_missing=True)
+          counts = {}
+          for img, target in zip(lfw.images, lfw.target):
+              name = lfw.target_names[target].replace(" ", "_")
+              d = out / name
+              d.mkdir(parents=True, exist_ok=True)
+              c = counts.get(name, 0) + 1
+              counts[name] = c
+              arr = (img * 255).clip(0, 255).astype(np.uint8) if img.max() <= 1.0 else img.astype(np.uint8)
+              Image.fromarray(arr).save(d / f"{name}_{c:04d}.jpg")
+          print("Saved LFW subjects:", len(counts), "images:", sum(counts.values()))
+          PY
+      - name: Run phylogeny train, eval, and report on real LFW
+        env:
+          PYTHONPATH: .
+        run: |
+          python -u -m phylogeny.train --config configs/default.yaml
+          python -u -m phylogeny.eval --config configs/default.yaml
+          python -u -m phylogeny.report --config configs/default.yaml
+          python -m pytest tests -v -ra --tb=short
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phylogeny-report
+          path: |
+            REPORT.md
+            outputs/figures/full/*.svg
+            outputs/logs/full/*.json

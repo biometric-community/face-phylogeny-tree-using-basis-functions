@@ -16,12 +16,19 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from phylogeny.basis.transforms import fit_separable_poly, make_chain, to_gray_array
+from phylogeny.basis.transforms import (
+    chebyshev_values,
+    fit_separable_poly,
+    legendre_values,
+    make_chain,
+    to_gray_array,
+)
 from phylogeny.data.lfw_sets import list_subjects, load_image, resolve_lfw
 from phylogeny.ipt.tree import (
     build_score_matrix,
     edge_accuracy,
     rank_hit,
+    reconstruct_arborescence,
     reconstruct_edges,
     root_candidates,
 )
@@ -32,17 +39,36 @@ def load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def pairwise_alphas(grays: List[np.ndarray], family: str, order: int) -> np.ndarray:
+def pairwise_alphas_and_residuals(
+    grays: List[np.ndarray], family: str, order: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute pairwise polynomial α, reconstruction MSE D[i,j] (j→i), and sharpness hf."""
     n = len(grays)
     d = order
-    out = np.zeros((n, n, d), dtype=np.float64)
+    alphas = np.zeros((n, n, d), dtype=np.float64)
+    residuals = np.zeros((n, n), dtype=np.float64)
+    values = chebyshev_values if family == "chebyshev" else legendre_values
+    hf = np.zeros(n, dtype=np.float64)
+    for i, g in enumerate(grays):
+        gx = np.abs(np.diff(g, axis=1)).mean()
+        gy = np.abs(np.diff(g, axis=0)).mean()
+        hf[i] = float(gx + gy)
     for i in range(n):
+        yi = grays[i].ravel()
         for j in range(n):
             if i == j:
                 continue
-            # α fitting Ii from Ij
-            out[i, j] = fit_separable_poly(grays[j], grays[i], family=family, order=order)
-    return out
+            a = fit_separable_poly(grays[j], grays[i], family=family, order=order)
+            alphas[i, j] = a
+            xj = 2.0 * grays[j].ravel() - 1.0
+            pred = values(xj, order).T @ a
+            residuals[i, j] = float(np.mean((yi - pred) ** 2))
+    return alphas, residuals, hf
+
+
+def pairwise_alphas(grays: List[np.ndarray], family: str, order: int) -> np.ndarray:
+    alphas, _, _ = pairwise_alphas_and_residuals(grays, family, order)
+    return alphas
 
 
 def evaluate(cfg: dict) -> Dict:
@@ -82,9 +108,25 @@ def evaluate(cfg: dict) -> Dict:
         true_root_pos = order_idx.index(0)  # where original root landed
         imgs = [chain[i][0] for i in order_idx]
         grays = [to_gray_array(im, gray_size) for im in imgs]
-        alphas = pairwise_alphas(grays, family, order)
-        S = build_score_matrix(alphas, alphas, pf, pb, bandwidth=bandwidth)
-        cands = root_candidates(S, top_k=3)
+        alphas, residuals, hf = pairwise_alphas_and_residuals(grays, family, order)
+        S_parzen = build_score_matrix(alphas, alphas, pf, pb, bandwidth=bandwidth)
+        # Combine Parzen likelihood ratio with asymmetric mapping residual and spatial sharpness
+        res_scale = float(np.median(residuals[residuals > 0])) + 1e-8 if np.any(residuals > 0) else 1.0
+        hf_scale = float(np.std(hf)) + 1e-8
+        S_comb = np.zeros_like(S_parzen)
+        cost = np.zeros_like(residuals)
+        for i in range(chain_len):
+            for j in range(chain_len):
+                if i == j:
+                    continue
+                asym_res = (residuals[j, i] - residuals[i, j]) / res_scale
+                asym_hf = (hf[j] - hf[i]) / hf_scale
+                # S[i,j] > 0 means j is ancestor of i
+                S_comb[i, j] = float(np.tanh(S_parzen[i, j] / 2.0) + 1.5 * np.tanh(asym_res) + 1.5 * np.tanh(asym_hf))
+                # Directed edge cost for Optimum Branching: low mapping MSE + forward direction preference
+                dir_pen = 0.0 if S_comb[i, j] > 0 else 2.5 * abs(S_comb[i, j])
+                cost[i, j] = float(residuals[i, j] / res_scale + dir_pen)
+        cands = root_candidates(S_comb, top_k=3)
         if rank_hit(cands, true_root_pos, 1):
             rank1 += 1
         if rank_hit(cands, true_root_pos, 2):
@@ -95,15 +137,7 @@ def evaluate(cfg: dict) -> Dict:
         # original: 0→1→2→... ; mapped via order_idx
         pos_of = {orig: pos for pos, orig in enumerate(order_idx)}
         gt_edges = [(pos_of[i], pos_of[i + 1]) for i in range(chain_len - 1)]
-        pred_edges = reconstruct_edges(S, threshold=0.0)
-        # keep only tree-like: highest score parent per child
-        n = chain_len
-        best_parent = {}
-        for p, c in pred_edges:
-            sc = S[c, p]
-            if c not in best_parent or sc > best_parent[c][1]:
-                best_parent[c] = (p, sc)
-        pred_tree = [(p, c) for c, (p, _) in best_parent.items()]
+        pred_tree = reconstruct_arborescence(cost, root=cands[0])
         ea = edge_accuracy(pred_tree, gt_edges)
         edge_accs.append(ea)
         n_sets += 1

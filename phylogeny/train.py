@@ -50,15 +50,15 @@ def train(cfg: dict) -> Dict:
         for _ in range(pairs_per_subj):
             root_img = load_image(paths[int(rng.randint(0, len(paths)))])
             chain = make_chain(root_img, chain_len, rng)
-            # collect consecutive forward (parent→child) and reverse (child→parent) α
-            for i in range(len(chain) - 1):
-                parent = to_gray_array(chain[i][0], gray_size)
-                child = to_gray_array(chain[i + 1][0], gray_size)
-                # forward: child ≈ B(parent) → α_fwd fits child from parent
-                a_f = fit_separable_poly(parent, child, family=family, order=order)
-                a_b = fit_separable_poly(child, parent, family=family, order=order)
-                pf.append(a_f)
-                pb.append(a_b)
+            # collect all ancestral forward (ancestor→descendant) and reverse α
+            grays = [to_gray_array(im, gray_size) for im, _ in chain]
+            for i in range(len(grays) - 1):
+                for k in range(i + 1, len(grays)):
+                    # forward: descendant ≈ B(ancestor)
+                    a_f = fit_separable_poly(grays[i], grays[k], family=family, order=order)
+                    a_b = fit_separable_poly(grays[k], grays[i], family=family, order=order)
+                    pf.append(a_f)
+                    pb.append(a_b)
 
     pf_arr = np.stack(pf, axis=0)
     pb_arr = np.stack(pb, axis=0)
